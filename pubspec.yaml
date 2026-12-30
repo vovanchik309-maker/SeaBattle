@@ -1,0 +1,36 @@
+name: seabattle
+description: "Морской бой: партия по Wi-Fi и Bluetooth, игра с компьютером, мины и анимации ходов."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.4
+
+dependencies:
+  flutter:
+    sdk: flutter
+  bluetooth_low_energy: ^6.2.1
+  shared_preferences: ^2.5.6
+  audioplayers: ^6.5.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+
+  assets:
+    - assets/sounds/menu.mp3
+    - assets/sounds/placement.mp3
+    - assets/sounds/battle.mp3
+    - assets/sounds/torpedo.mp3
+    - assets/sounds/hit.mp3
+    - assets/sounds/splash.mp3
+    - assets/sounds/mine.mp3
+    - assets/sounds/alarm.mp3
+    - assets/sounds/sinking.mp3
+    - assets/sounds/victory.mp3
+    - assets/sounds/defeat.mp3
+    - assets/sounds/catched.mp3
