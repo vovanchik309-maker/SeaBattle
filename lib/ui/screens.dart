@@ -501,9 +501,9 @@ class _MenuScreenState extends State<MenuScreen> {
             padding: EdgeInsets.all(8),
             child: Center(child: CircularProgressIndicator()),
           ),
-          FilledButton.tonal(
+          OutlinedButton(
             onPressed: c.stopBleScan,
-            child: const Text('Отменить поиск'),
+            child: const Text('Отмена'),
           ),
         ],
       ];

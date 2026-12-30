@@ -73,21 +73,37 @@ class GameCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   TcpGuestTransport? _tcpGuest;
   BleHostTransport? _bleHost;
   BleGuestTransport? _bleGuest;
+
   StreamSubscription<Msg>? _msgSub;
   StreamSubscription<SessionEvent>? _eventSub;
   StreamSubscription<BleGameHost>? _bleFoundSub;
 
   bool _disposed = false;
 
-  /// Поколение попытки. Увеличивается в [_teardown], чтобы отменённые
-  /// async-попытки (waitForClient, startScan, connect и т.п.) не перебивали
-  /// состояние новой попытки через свой catch/stage = menu.
+  /// Поколение попытки. Увеличивается при отмене или смене режима,
+  /// чтобы завершившиеся async-операции не меняли состояние новой попытки.
   int _attempt = 0;
 
-  /// Хвост закрытия предыдущего BLE-транспорта. StartScan/StartHost
-  /// дожидаются его, чтобы не стартовать на ещё занятом адаптере.
-  /// Каждый шаг ограничен таймаутом на случай, если платформа подвиснет.
+  /// Очередь закрытия BLE-транспорта.
+  ///
+  /// Новая BLE-операция начинается только после фактического завершения
+  /// предыдущего закрытия. Future.timeout здесь не используется:
+  /// он не отменяет платформенную операцию и допускает конфликт адаптера.
   Future<void> _bleCloseTail = Future<void>.value();
+
+  /// Добавляет закрытие BLE-ресурса в общую последовательную очередь.
+  Future<void> _queueBleClose(Future<void> Function() action) {
+    final next = _bleCloseTail.then((_) async {
+      try {
+        await action();
+      } on Object {
+        // Ошибка закрытия не должна ломать очередь следующих закрытий.
+      }
+    });
+
+    _bleCloseTail = next;
+    return next;
+  }
 
   // ---------- Музыка и эффекты ----------
 
@@ -283,23 +299,34 @@ class GameCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     errorText = null;
     notifyListeners();
 
-    // Дожидаемся, пока предыдущий BLE-адаптер освободится.
+    // Ждём полного освобождения адаптера предыдущей попыткой.
     await _bleCloseTail;
-    if (myAttempt != _attempt) return;
+    if (myAttempt != _attempt || _disposed) return;
+
+    final host = BleHostTransport();
+    _bleHost = host;
 
     try {
-      _bleHost = BleHostTransport();
-      await _bleHost!.start('$kHostPrefix · $myName');
-      if (myAttempt != _attempt) return;
+      await host.start('$kHostPrefix · $myName');
 
-      connection = GameConnection(_bleHost!);
+      if (myAttempt != _attempt || _disposed) return;
+
+      connection = GameConnection(host);
       _attachSession(isHost: true);
+
       statusText = 'Вещаем. Соперник найдёт вас в списке.';
       stage = AppStage.placement;
       _playMusic('placement.mp3');
       notifyListeners();
     } on Object catch (e) {
       if (myAttempt != _attempt) return;
+
+      if (identical(_bleHost, host)) {
+        _bleHost = null;
+      }
+
+      unawaited(_queueBleClose(host.close));
+
       errorText = 'Bluetooth недоступен: $e';
       stage = AppStage.menu;
       _playMusic('menu.mp3');
@@ -315,69 +342,120 @@ class GameCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     searching = true;
     bleFound = const [];
     errorText = null;
+    statusText = 'Ищем соперников...';
     notifyListeners();
 
-    // Дожидаемся, пока предыдущий BLE-адаптер освободится.
+    // Ждём полного освобождения адаптера предыдущей попыткой.
     await _bleCloseTail;
-    if (myAttempt != _attempt) return;
+    if (myAttempt != _attempt || _disposed) return;
+
+    final guest = BleGuestTransport();
+    _bleGuest = guest;
 
     try {
-      _bleGuest = BleGuestTransport();
-      _bleFoundSub = _bleGuest!.found.listen((host) {
-        if (myAttempt != _attempt) return;
+      _bleFoundSub = guest.found.listen((host) {
+        if (myAttempt != _attempt || _disposed) return;
+
         final known = bleFound.any((h) => h.peripheral == host.peripheral);
         if (known) return;
+
         bleFound = [...bleFound, host];
         notifyListeners();
       });
-      await _bleGuest!.startScan();
-      if (myAttempt != _attempt) return;
+
+      await guest.startScan();
+
+      if (myAttempt != _attempt || _disposed) return;
     } on Object catch (e) {
       if (myAttempt != _attempt) return;
-      errorText = 'Bluetooth недоступен: $e';
+
+      final subscription = _bleFoundSub;
+      _bleFoundSub = null;
+
+      if (identical(_bleGuest, guest)) {
+        _bleGuest = null;
+      }
+
       searching = false;
+      errorText = 'Bluetooth недоступен: $e';
+
+      unawaited(_queueBleClose(() async {
+        await subscription?.cancel();
+        await guest.close();
+      }));
+
       notifyListeners();
     }
   }
 
   /// Остановить сканирование BLE (кнопка «Отменить поиск»).
   Future<void> stopBleScan() async {
-    if (!searching) return;
+    if (!searching && _bleGuest == null) return;
 
-    await _bleFoundSub?.cancel();
-    _bleFoundSub = null;
-
-    final guest = _bleGuest;
-    _bleGuest = null;
-    _bleCloseTail = _bleCloseTail.then((_) async {
-      try {
-        await guest?.close().timeout(const Duration(seconds: 3));
-      } on Object {}
-    });
+    // Аннулируем текущую попытку сразу, до любого await.
+    _attempt++;
 
     searching = false;
+    bleFound = const [];
+
+    final subscription = _bleFoundSub;
+    final guest = _bleGuest;
+
+    _bleFoundSub = null;
+    _bleGuest = null;
+
+    // Сначала отменяем подписку, затем закрываем транспорт.
+    final closing = _queueBleClose(() async {
+      await subscription?.cancel();
+      await guest?.close();
+    });
+
     if (!_disposed) notifyListeners();
+
+    await closing;
   }
 
   Future<void> connectBle(BleGameHost host) async {
     final myAttempt = _attempt;
+    final guest = _bleGuest;
+
+    if (guest == null || myAttempt != _attempt) return;
 
     statusText = 'Подключаемся к ${host.displayName}...';
+    errorText = null;
     notifyListeners();
 
     try {
-      await _bleGuest!.connect(host);
-      if (myAttempt != _attempt) return;
+      await guest.connect(host);
 
-      _connectTo(_bleGuest!, isHost: false);
+      if (myAttempt != _attempt || _disposed) return;
+      if (!identical(_bleGuest, guest)) return;
+
+      _connectTo(guest, isHost: false);
+
       searching = false;
       statusText = 'Подключено!';
       stage = AppStage.placement;
       _playMusic('placement.mp3');
       notifyListeners();
     } on Object catch (e) {
-      if (myAttempt != _attempt) return;
+      if (myAttempt != _attempt || _disposed) return;
+
+      final subscription = _bleFoundSub;
+      _bleFoundSub = null;
+
+      if (identical(_bleGuest, guest)) {
+        _bleGuest = null;
+      }
+
+      searching = false;
       errorText = 'Не удалось подключиться: $e';
+
+      unawaited(_queueBleClose(() async {
+        await subscription?.cancel();
+        await guest.close();
+      }));
+
       notifyListeners();
     }
   }
@@ -472,7 +550,7 @@ class GameCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     _eventSub?.cancel();
     _eventSub = null;
 
-    _bleFoundSub?.cancel();
+    final foundSubscription = _bleFoundSub;
     _bleFoundSub = null;
 
     _bot?.dispose();
@@ -488,22 +566,19 @@ class GameCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     _tcpGuest?.close();
     _tcpGuest = null;
 
-    // BLE-адаптеру нужно время, чтобы освободиться после close().
-    // Копим закрытие в хвост, который дожидаются startBleHost/startBleScan.
-    // Таймаут — страховка, если платформа подвиснет на stopAdvertising
-    // или stopDiscovery: следующая попытка стартует через 3 с, а не вечно.
-    final prevBleHost = _bleHost;
-    final prevBleGuest = _bleGuest;
+    // Синхронно отсоединяем старые транспорты от координатора.
+    final previousBleHost = _bleHost;
+    final previousBleGuest = _bleGuest;
+
     _bleHost = null;
     _bleGuest = null;
-    _bleCloseTail = _bleCloseTail.then((_) async {
-      try {
-        await prevBleHost?.close().timeout(const Duration(seconds: 3));
-      } on Object {}
-      try {
-        await prevBleGuest?.close().timeout(const Duration(seconds: 3));
-      } on Object {}
-    });
+
+    // Закрытие выполняется строго по очереди.
+    unawaited(_queueBleClose(() async {
+      await foundSubscription?.cancel();
+      await previousBleHost?.close();
+      await previousBleGuest?.close();
+    }));
 
     connection = null;
     session = null;
